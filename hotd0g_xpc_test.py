@@ -1,46 +1,85 @@
 #!/usr/bin/env python3
-# hotd0g_xpc_test.py — chỉ test connection, không grant
+# hotd0g_xpc_objc.py — test NSXPCConnection bằng objc runtime
 import ctypes
 import ctypes.util
 import os
 import sys
 
-# Thử load private frameworks (thường fail trong a-Shell/LibTerm)
-def try_load(name):
-    path = f"/System/Library/PrivateFrameworks/{name}.framework/{name}"
-    try:
-        return ctypes.CDLL(path)
-    except OSError as e:
-        print(f"[-] load {name}: {e}")
-        return None
+# --- Objective-C runtime ---
+objc = ctypes.CDLL(ctypes.util.find_library("objc") or "/usr/lib/libobjc.A.dylib")
+
+# Types
+id_t = ctypes.c_void_p
+SEL = ctypes.c_void_p
+Class = ctypes.c_void_p
+
+objc.objc_getClass.restype = Class
+objc.objc_getClass.argtypes = [ctypes.c_char_p]
+objc.sel_registerName.restype = SEL
+objc.sel_registerName.argtypes = [ctypes.c_char_p]
+objc.objc_msgSend.restype = id_t
+objc.objc_msgSend.argtypes = [id_t, SEL]
+
+def cls(name):
+    return objc.objc_getClass(name.encode())
+
+def sel(name):
+    return objc.sel_registerName(name.encode())
+
+def msg(obj, selector, *args):
+    # simple version: only supports id/SEL style for now
+    types = [id_t, SEL] + [id_t] * len(args)
+    func = objc.objc_msgSend
+    func.restype = id_t
+    func.argtypes = types
+    return func(obj, sel(selector), *args)
 
 print("[*] uid=%d pid=%d" % (os.getuid(), os.getpid()))
-print("[*] home=%s" % os.environ.get("HOME", "?"))
 
-# 1. Thử load VoiceShortcuts / FileProvider
-vs = try_load("VoiceShortcuts")
-fp = try_load("FileProvider")
-print("[*] VoiceShortcuts:", "loaded" if vs else "failed")
-print("[*] FileProvider:", "loaded" if fp else "failed")
+# 1. Tạo NSXPCConnection
+NSXPCConnection = cls("NSXPCConnection")
+if not NSXPCConnection:
+    print("[-] NSXPCConnection class not found")
+    sys.exit(1)
 
-# 2. Thử gọi sandbox_extension_* (thường có trong libsystem)
-try:
-    lib = ctypes.CDLL(None)
-    # chỉ kiểm tra symbol tồn tại
-    consume = getattr(lib, "sandbox_extension_consume", None)
-    print("[*] sandbox_extension_consume:", "found" if consume else "missing")
-except Exception as e:
-    print("[-] libsystem:", e)
+service = b"com.apple.siri.VoiceShortcuts.xpc"
+conn = msg(NSXPCConnection, "initWithMachServiceName:options:", 
+           ctypes.c_void_p(ctypes.cast(ctypes.create_string_buffer(service), ctypes.c_void_p).value), 
+           0)
+# Cách đơn giản hơn: dùng NSString
+NSString = cls("NSString")
+svc_str = msg(NSString, "stringWithUTF8String:", ctypes.c_char_p(service))
+conn = msg(NSXPCConnection, "initWithMachServiceName:options:", svc_str, 0)
 
-# 3. Kiểm tra có thể tạo bookmark từ path trong container không
-try:
-    import Foundation
-    url = Foundation.NSURL.fileURLWithPath_(os.environ.get("HOME", "/"))
-    bm, err = url.bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error_(
-        0, None, None, None
-    )
-    print("[*] local bookmark:", "ok" if bm else "fail", err)
-except Exception as e:
-    print("[-] Foundation bookmark:", type(e).__name__, e)
+if not conn:
+    print("[-] failed to create NSXPCConnection")
+    sys.exit(1)
+print("[+] NSXPCConnection created:", hex(conn or 0))
 
-print("[*] done — nếu load framework fail thì cần native shim hoặc cách khác")
+# 2. Set remote interface (thử protocol có sẵn hoặc nil)
+# Nhiều trường hợp cần set protocol trước khi resume
+proto_name = b"VCVoiceShortcutManagerXPCInterface"
+proto = objc.objc_getProtocol(proto_name) if hasattr(objc, "objc_getProtocol") else None
+if proto:
+    iface = msg(cls("NSXPCInterface"), "interfaceWithProtocol:", proto)
+    msg(conn, "setRemoteObjectInterface:", iface)
+    print("[+] set remote interface from protocol")
+else:
+    print("[!] protocol not found, continuing without explicit interface")
+
+# 3. Resume
+msg(conn, "resume")
+print("[+] resume called")
+
+# 4. Lấy remoteObjectProxy
+proxy = msg(conn, "remoteObjectProxy")
+print("[+] remoteObjectProxy:", hex(proxy or 0) if proxy else "nil")
+
+# 5. Thử gọi method đơn giản (có thể fail vì thiếu completion block)
+# getVoiceShortcutsWithCompletion: cần block, nên bỏ qua ở bản này
+print("[*] connection test done")
+print("[*] nếu proxy != nil thì XPC channel mở được từ Python")
+
+# Giữ process một chút để xem log hệ thống (tùy chọn)
+import time
+time.sleep(1)
