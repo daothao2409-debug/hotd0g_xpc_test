@@ -1,4 +1,3 @@
-cat > hotd0g_xpc_test.py << 'EOF'
 #!/usr/bin/env python3
 # hotd0g_xpc_test.py v2 — test NSXPCConnection bằng objc runtime
 import ctypes
@@ -65,7 +64,3 @@ print("[+] resume called")
 
 proxy = msg(conn, "remoteObjectProxy")
 print("[+] remoteObjectProxy:", "ok" if proxy else "nil")
-
-print("[*] test done")
-time.sleep(0.5)
-EOF
